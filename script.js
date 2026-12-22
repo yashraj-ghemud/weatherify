@@ -1,11 +1,11 @@
 /* ============================================
-   WeatherWise - JavaScript Functionality
+   Weatherify - JavaScript Functionality
    ============================================ */
 
-// API Configuration
-const API_KEY = 'c03a802ccfed89a203ab57d8f84ad0f1'; // Replace with your OpenWeatherMap API key
-const BASE_URL = 'https://api.openweathermap.org/data/2.5';
-const GEO_URL = 'https://api.openweathermap.org/geo/1.0';
+// Data comes from Open-Meteo. It is free for non-commercial use and needs no API key.
+const GEO_URL = 'https://geocoding-api.open-meteo.com/v1/search';
+const FORECAST_URL = 'https://api.open-meteo.com/v1/forecast';
+const AIR_URL = 'https://air-quality-api.open-meteo.com/v1/air-quality';
 
 // DOM Elements
 const elements = {
@@ -186,50 +186,48 @@ function clearInput() {
 }
 
 async function searchWeather(city) {
+    await loadWeather(async () => {
+        const place = await findPlace(city);
+        if (!place) {
+            throw new Error('City not found. Please check the spelling and try again.');
+        }
+        return place;
+    }, city);
+}
+
+// Loads and shows the weather for whatever place `getPlace` resolves to.
+// `searchTerm` is remembered in the recent list; leave it out for GPS lookups.
+async function loadWeather(getPlace, searchTerm) {
     showLoader();
     hideError();
     hideWeatherData();
 
     try {
-        // Get coordinates first
-        const geoData = await fetchGeoData(city);
-        if (!geoData || geoData.length === 0) {
-            throw new Error('City not found. Please check the spelling and try again.');
-        }
+        const place = await getPlace();
+        state.currentCity = place.label;
 
-        const { lat, lon, name, country, state: region } = geoData[0];
-        state.currentCity = region ? `${name}, ${region}, ${country}` : `${name}, ${country}`;
-
-        // Fetch all weather data in parallel
-        const [currentWeather, forecast, airQuality] = await Promise.all([
-            fetchCurrentWeather(lat, lon),
-            fetchForecast(lat, lon),
-            fetchAirQuality(lat, lon)
+        const [weather, airQuality] = await Promise.all([
+            fetchWeather(place.latitude, place.longitude),
+            fetchAirQuality(place.latitude, place.longitude)
         ]);
 
-        state.currentData = {
-            current: currentWeather,
-            forecast: forecast,
-            airQuality: airQuality,
-            lat,
-            lon
-        };
+        state.currentData = { ...weather, airQuality };
 
-        // Update UI
-        displayCurrentWeather(currentWeather);
-        displayForecast(forecast);
-        displayHourlyForecast(forecast);
+        displayCurrentWeather(weather.current);
+        displayForecast(weather.daily);
+        displayHourlyForecast(weather.hourly);
         displayAirQuality(airQuality);
-        updateBackgroundTheme(currentWeather);
+        updateBackgroundTheme(weather.current);
 
-        // Save to recent searches
-        addToRecentSearches(city);
-        saveToLocalStorage();
+        if (searchTerm) {
+            state.lastSearchedCity = searchTerm;
+            addToRecentSearches(searchTerm);
+            saveToLocalStorage();
+        }
 
         hideLoader();
         showWeatherData();
         showToast(`Weather data loaded for ${state.currentCity}`);
-
     } catch (error) {
         hideLoader();
         showError(error.message);
@@ -240,61 +238,110 @@ async function searchWeather(city) {
 // ============================================
 // API Calls
 // ============================================
-async function fetchGeoData(city) {
-    const response = await fetch(
-        `${GEO_URL}/direct?q=${encodeURIComponent(city)}&limit=1&appid=${API_KEY}`
-    );
-
-    if (!response.ok) {
-        if (response.status === 401) {
-            throw new Error('Invalid API key. Please check your OpenWeatherMap API key in script.js. Note: New API keys can take up to 2 hours to activate.');
-        }
-        throw new Error('Failed to fetch location data. Please try again.');
-    }
-
+async function getJSON(url, params, failure) {
+    const response = await fetch(`${url}?${new URLSearchParams(params)}`);
+    if (!response.ok) throw new Error(failure);
     return response.json();
 }
 
-async function fetchCurrentWeather(lat, lon) {
-    const response = await fetch(
-        `${BASE_URL}/weather?lat=${lat}&lon=${lon}&appid=${API_KEY}&units=metric`
-    );
+async function findPlace(city) {
+    const data = await getJSON(GEO_URL, { name: city, count: 1, language: 'en' },
+        'Failed to look up that city. Please try again.');
+    const hit = data.results?.[0];
+    if (!hit) return null;
 
-    if (!response.ok) {
-        if (response.status === 401) {
-            throw new Error('Invalid API key. Please check your OpenWeatherMap API key in script.js. Note: New API keys can take up to 2 hours to activate.');
-        }
-        throw new Error('Failed to fetch weather data. Please try again.');
-    }
-
-    return response.json();
+    const parts = [hit.name, hit.admin1, hit.country_code].filter(Boolean);
+    return {
+        latitude: hit.latitude,
+        longitude: hit.longitude,
+        label: [...new Set(parts)].join(', ')
+    };
 }
 
-async function fetchForecast(lat, lon) {
-    const response = await fetch(
-        `${BASE_URL}/forecast?lat=${lat}&lon=${lon}&appid=${API_KEY}&units=metric`
-    );
+// WMO weather codes -> [group, description, icon number]
+const WMO = {
+    0: ['Clear', 'clear sky', '01'], 1: ['Clear', 'mainly clear', '02'],
+    2: ['Clouds', 'partly cloudy', '03'], 3: ['Clouds', 'overcast', '04'],
+    45: ['Fog', 'fog', '50'], 48: ['Fog', 'freezing fog', '50'],
+    51: ['Drizzle', 'light drizzle', '09'], 53: ['Drizzle', 'drizzle', '09'], 55: ['Drizzle', 'heavy drizzle', '09'],
+    56: ['Drizzle', 'freezing drizzle', '09'], 57: ['Drizzle', 'heavy freezing drizzle', '09'],
+    61: ['Rain', 'light rain', '10'], 63: ['Rain', 'rain', '10'], 65: ['Rain', 'heavy rain', '10'],
+    66: ['Rain', 'freezing rain', '13'], 67: ['Rain', 'heavy freezing rain', '13'],
+    71: ['Snow', 'light snow', '13'], 73: ['Snow', 'snow', '13'], 75: ['Snow', 'heavy snow', '13'], 77: ['Snow', 'snow grains', '13'],
+    80: ['Rain', 'light showers', '09'], 81: ['Rain', 'showers', '09'], 82: ['Rain', 'violent showers', '09'],
+    85: ['Snow', 'light snow showers', '13'], 86: ['Snow', 'heavy snow showers', '13'],
+    95: ['Thunderstorm', 'thunderstorm', '11'], 96: ['Thunderstorm', 'thunderstorm with hail', '11'], 99: ['Thunderstorm', 'thunderstorm with heavy hail', '11']
+};
 
-    if (!response.ok) {
-        if (response.status === 401) {
-            throw new Error('Invalid API key. Please check your OpenWeatherMap API key in script.js. Note: New API keys can take up to 2 hours to activate.');
-        }
-        throw new Error('Failed to fetch forecast data. Please try again.');
-    }
-
-    return response.json();
+function describe(code, isDay = 1) {
+    const [main, description, icon] = WMO[code] || ['Clouds', 'unknown conditions', '03'];
+    return [{ main, description, icon: icon + (isDay ? 'd' : 'n') }];
 }
 
-async function fetchAirQuality(lat, lon) {
-    const response = await fetch(
-        `${BASE_URL}/air_pollution?lat=${lat}&lon=${lon}&appid=${API_KEY}`
-    );
+async function fetchWeather(latitude, longitude) {
+    const data = await getJSON(FORECAST_URL, {
+        latitude, longitude, timezone: 'auto', timeformat: 'unixtime', forecast_days: 6, wind_speed_unit: 'ms',
+        current: 'temperature_2m,apparent_temperature,relative_humidity_2m,is_day,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,visibility,uv_index',
+        hourly: 'temperature_2m,weather_code,is_day',
+        daily: 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset'
+    }, 'Failed to fetch weather data. Please try again.');
 
-    if (!response.ok) {
+    const { current: now, hourly, daily, utc_offset_seconds: timezone } = data;
+    const nextHour = Math.max(0, hourly.time.findIndex(t => t > now.time) - 1);
+
+    return {
+        current: {
+            main: {
+                temp: now.temperature_2m,
+                feels_like: now.apparent_temperature,
+                temp_max: daily.temperature_2m_max[0],
+                temp_min: daily.temperature_2m_min[0],
+                humidity: now.relative_humidity_2m,
+                pressure: Math.round(now.pressure_msl)
+            },
+            weather: describe(now.weather_code, now.is_day),
+            wind: { speed: now.wind_speed_10m, deg: now.wind_direction_10m },
+            visibility: now.visibility,
+            clouds: { all: now.cloud_cover },
+            uv: now.uv_index,
+            sys: { sunrise: daily.sunrise[0], sunset: daily.sunset[0] },
+            timezone
+        },
+        hourly: hourly.time.slice(nextHour, nextHour + 24).map((dt, i) => ({
+            dt, timezone,
+            temp: hourly.temperature_2m[nextHour + i],
+            weather: describe(hourly.weather_code[nextHour + i], hourly.is_day[nextHour + i])
+        })),
+        daily: daily.time.slice(1).map((dt, i) => ({
+            dt, timezone,
+            temp_max: daily.temperature_2m_max[i + 1],
+            temp_min: daily.temperature_2m_min[i + 1],
+            weather: describe(daily.weather_code[i + 1])
+        }))
+    };
+}
+
+async function fetchAirQuality(latitude, longitude) {
+    try {
+        const { current } = await getJSON(AIR_URL, {
+            latitude, longitude,
+            current: 'european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,sulphur_dioxide,carbon_monoxide'
+        }, 'No air quality data');
+        if (current.european_aqi == null) return null;
+        // European AQI steps are 20 wide; the cards use a 1 to 5 scale.
+        const aqi = Math.min(5, Math.max(1, Math.ceil(current.european_aqi / 20)));
+        return {
+            list: [{
+                main: { aqi },
+                components: {
+                    pm2_5: current.pm2_5, pm10: current.pm10, o3: current.ozone,
+                    no2: current.nitrogen_dioxide, so2: current.sulphur_dioxide, co: current.carbon_monoxide
+                }
+            }]
+        };
+    } catch {
         return null; // Air quality is optional
     }
-
-    return response.json();
 }
 
 // ============================================
@@ -310,27 +357,11 @@ function getCurrentLocation() {
     showToast('Getting your location...');
 
     navigator.geolocation.getCurrentPosition(
-        async (position) => {
-            const { latitude, longitude } = position.coords;
-
-            try {
-                // Reverse geocode to get city name
-                const response = await fetch(
-                    `${GEO_URL}/reverse?lat=${latitude}&lon=${longitude}&limit=1&appid=${API_KEY}`
-                );
-
-                const data = await response.json();
-                if (data && data.length > 0) {
-                    const cityName = data[0].name;
-                    elements.cityInput.value = cityName;
-                    state.lastSearchedCity = cityName;
-                    searchWeather(cityName);
-                }
-            } catch (error) {
-                hideLoader();
-                showError('Could not determine your location. Please enter a city manually.');
-            }
-        },
+        ({ coords }) => loadWeather(async () => ({
+            latitude: coords.latitude,
+            longitude: coords.longitude,
+            label: 'Your location'
+        })),
         (error) => {
             hideLoader();
             switch (error.code) {
@@ -364,7 +395,7 @@ function displayCurrentWeather(data) {
 
     // Date & Time
     const now = new Date();
-    elements.dateTime.textContent = formatDateTime(now);
+    elements.dateTime.textContent = formatDateTime(now, data.timezone);
 
     // Weather Badge
     elements.weatherBadge.querySelector('span').textContent = data.weather[0].main;
@@ -401,7 +432,7 @@ function displayCurrentWeather(data) {
     elements.windDir.textContent = getWindDirection(windDeg);
 
     elements.pressure.textContent = data.main.pressure;
-    elements.visibility.textContent = (data.visibility / 1000).toFixed(1);
+    elements.visibility.textContent = data.visibility == null ? '--' : (data.visibility / 1000).toFixed(1);
 
     // Sunrise & Sunset
     const timezone = data.timezone;
@@ -410,24 +441,19 @@ function displayCurrentWeather(data) {
 
     elements.clouds.textContent = data.clouds.all;
 
-    // UV Index (requires additional API call or estimate)
-    estimateUVIndex(data);
+    displayUVIndex(data.uv);
 
     // Update last update time
-    elements.lastUpdate.textContent = formatTime(Date.now() / 1000);
+    elements.lastUpdate.textContent = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 }
 
 function displayForecast(data) {
     elements.forecastContainer.innerHTML = '';
 
-    // Get daily forecasts (one per day at noon)
-    const dailyForecasts = getDailyForecasts(data.list);
-
-    dailyForecasts.forEach((day, index) => {
-        const temp = convertTemperature(day.main.temp);
-        const tempMax = convertTemperature(day.main.temp_max);
-        const tempMin = convertTemperature(day.main.temp_min);
-        const date = new Date(day.dt * 1000);
+    data.forEach((day, index) => {
+        const tempMax = convertTemperature(day.temp_max);
+        const tempMin = convertTemperature(day.temp_min);
+        const date = atPlace(day.dt, day.timezone);
 
         const card = document.createElement('div');
         card.className = 'forecast-card';
@@ -453,12 +479,9 @@ function displayForecast(data) {
 function displayHourlyForecast(data) {
     elements.hourlyContainer.innerHTML = '';
 
-    // Get next 24 hours (8 entries at 3-hour intervals)
-    const hourlyData = data.list.slice(0, 8);
-
-    hourlyData.forEach((hour, index) => {
-        const temp = convertTemperature(hour.main.temp);
-        const time = new Date(hour.dt * 1000);
+    data.forEach((hour, index) => {
+        const temp = convertTemperature(hour.temp);
+        const time = atPlace(hour.dt, hour.timezone);
 
         const card = document.createElement('div');
         card.className = `hourly-card ${index === 0 ? 'now' : ''}`;
@@ -638,8 +661,8 @@ function toggleUnit() {
     // Refresh display if we have data
     if (state.currentData) {
         displayCurrentWeather(state.currentData.current);
-        displayForecast(state.currentData.forecast);
-        displayHourlyForecast(state.currentData.forecast);
+        displayForecast(state.currentData.daily);
+        displayHourlyForecast(state.currentData.hourly);
     }
 
     showToast(`Temperature unit changed to ${state.isCelsius ? 'Celsius' : 'Fahrenheit'}`);
@@ -710,40 +733,34 @@ function scrollHourly(direction) {
 // ============================================
 // Helper Functions
 // ============================================
-function formatDateTime(date) {
-    const options = {
-        weekday: 'long',
-        year: 'numeric',
-        month: 'long',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit'
-    };
-    return date.toLocaleDateString('en-US', options);
+// Shifts a unix time so that reading it as UTC gives the clock at the searched place.
+function atPlace(timestamp, timezoneOffset) {
+    return new Date((timestamp + timezoneOffset) * 1000);
 }
 
-function formatTime(timestamp, timezoneOffset = 0) {
-    const date = new Date((timestamp + timezoneOffset) * 1000);
-    return date.toLocaleTimeString('en-US', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true
+function formatDateTime(date, timezoneOffset) {
+    return atPlace(date.getTime() / 1000, timezoneOffset).toLocaleString('en-US', {
+        weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+        hour: '2-digit', minute: '2-digit', timeZone: 'UTC'
+    });
+}
+
+function formatTime(timestamp, timezoneOffset) {
+    return atPlace(timestamp, timezoneOffset).toLocaleTimeString('en-US', {
+        hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'UTC'
     });
 }
 
 function formatDayName(date) {
-    return date.toLocaleDateString('en-US', { weekday: 'long' });
+    return date.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 }
 
 function formatShortDate(date) {
-    return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
 function formatHourTime(date) {
-    return date.toLocaleTimeString('en-US', {
-        hour: 'numeric',
-        hour12: true
-    });
+    return date.toLocaleTimeString('en-US', { hour: 'numeric', hour12: true, timeZone: 'UTC' });
 }
 
 function capitalizeWords(str) {
@@ -757,81 +774,11 @@ function getWindDirection(degrees) {
     return directions[index];
 }
 
-function getDailyForecasts(list) {
-    const daily = [];
-    const seen = new Set();
-
-    // Skip first day (today) and get one forecast per day around noon
-    for (const item of list) {
-        const date = new Date(item.dt * 1000);
-        const dateKey = date.toDateString();
-
-        // Skip today
-        if (dateKey === new Date().toDateString()) continue;
-
-        // Get forecast around noon (12:00)
-        const hour = date.getHours();
-        if (!seen.has(dateKey) && hour >= 11 && hour <= 14) {
-            seen.add(dateKey);
-            daily.push(item);
-        }
-
-        if (daily.length >= 5) break;
-    }
-
-    // If we didn't get enough, fill with first entry of each remaining day
-    if (daily.length < 5) {
-        for (const item of list) {
-            const date = new Date(item.dt * 1000);
-            const dateKey = date.toDateString();
-
-            if (dateKey === new Date().toDateString()) continue;
-
-            if (!seen.has(dateKey)) {
-                seen.add(dateKey);
-                daily.push(item);
-            }
-
-            if (daily.length >= 5) break;
-        }
-    }
-
-    return daily;
-}
-
-function estimateUVIndex(data) {
-    // Estimate UV index based on cloud cover and time
-    const clouds = data.clouds.all;
-    const now = new Date();
-    const hour = now.getHours();
-
-    let baseUV = 0;
-
-    // Peak UV hours (10 AM - 4 PM)
-    if (hour >= 10 && hour <= 16) {
-        baseUV = 6;
-        if (hour >= 11 && hour <= 15) baseUV = 8;
-        if (hour >= 12 && hour <= 14) baseUV = 10;
-    } else if (hour >= 7 && hour < 10 || hour > 16 && hour <= 19) {
-        baseUV = 3;
-    }
-
-    // Reduce based on cloud cover
-    const cloudFactor = 1 - (clouds / 100) * 0.75;
-    const estimatedUV = Math.round(baseUV * cloudFactor);
-
-    elements.uvIndex.textContent = estimatedUV;
-
-    // Add color indicator
-    if (estimatedUV <= 2) {
-        elements.uvIndex.className = 'detail-value uv-low';
-    } else if (estimatedUV <= 5) {
-        elements.uvIndex.className = 'detail-value uv-moderate';
-    } else if (estimatedUV <= 7) {
-        elements.uvIndex.className = 'detail-value uv-high';
-    } else {
-        elements.uvIndex.className = 'detail-value uv-very-high';
-    }
+function displayUVIndex(uv) {
+    const value = Math.round(uv ?? 0);
+    const level = value <= 2 ? 'low' : value <= 5 ? 'moderate' : value <= 7 ? 'high' : 'very-high';
+    elements.uvIndex.textContent = value;
+    elements.uvIndex.className = `detail-value uv-${level}`;
 }
 
 // ============================================
@@ -913,14 +860,8 @@ document.addEventListener('keydown', (e) => {
 // Service Worker Registration (PWA Support)
 // ============================================
 if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js')
-            .then(registration => {
-                console.log('ServiceWorker registered:', registration);
-            })
-            .catch(error => {
-                console.log('ServiceWorker registration failed:', error);
-            });
+    navigator.serviceWorker.register('sw.js').catch(error => {
+        console.log('ServiceWorker registration failed:', error);
     });
 }
 
